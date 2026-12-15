@@ -1127,6 +1127,61 @@ class ProfileTest(Fixture):
         a = harnist.compile_profile(harnist.load_profiles(None)["review"], "codex", self.tmp)["argv"]
         self.assertIn("skills.include_instructions=false", a)  # --ignore-user-config 만으로는 ~/.agents/skills 가 실린다
 
+    def test_gemini_and_agy_profile_compile_and_i18n(self):
+        profs = harnist.load_profiles(None)
+        rev_g = harnist.compile_profile(profs["review"], "gemini", self.tmp)
+        self.assertEqual(rev_g["vendor"], "gemini")
+        self.assertIn("--approval-mode", rev_g["argv"])
+        self.assertEqual(rev_g["argv"][rev_g["argv"].index("--approval-mode") + 1], "plan")
+        self.assertEqual(rev_g["env"].get("LLM_ASSEMBLE_WORKER"), "1")
+        self.assertEqual(self.levels(rev_g)["write"], "enforced")
+
+        del_g = harnist.compile_profile(profs["delegate"], "gemini", self.tmp)
+        self.assertEqual(del_g["argv"][del_g["argv"].index("--approval-mode") + 1], "auto_edit")
+        self.assertIn("--sandbox", del_g["argv"])
+
+        rev_a = harnist.compile_profile(profs["review"], "agy", self.tmp)
+        self.assertEqual(rev_a["vendor"], "agy")
+        self.assertIn("--disable-slash-commands", rev_a["argv"])
+        self.assertIn("--json-schema", rev_a["argv"])
+        self.assertEqual(self.levels(rev_a)["output"], "enforced")
+        self.assertEqual(rev_a["env"].get("LLM_ASSEMBLE_WORKER"), "1")
+
+        del_a = harnist.compile_profile(profs["delegate"], "agy", self.tmp)
+        self.assertIn("--mode", del_a["argv"])
+        self.assertEqual(del_a["argv"][del_a["argv"].index("--mode") + 1], "accept-edits")
+
+        # Verify English translation mode has no untranslated Korean strings in props
+        old_lang = os.environ.get("HARNIST_LANG")
+        os.environ["HARNIST_LANG"] = "en"
+        try:
+            for vendor in ("gemini", "agy"):
+                compiled = harnist.compile_profile(profs["review"], vendor, self.tmp)
+                for row in compiled["props"]:
+                    self.assertFalse(any("\uac00" <= ch <= "\ud7a3" for ch in str(row["how"])), row)
+        finally:
+            if old_lang is None:
+                os.environ.pop("HARNIST_LANG", None)
+            else:
+                os.environ["HARNIST_LANG"] = old_lang
+
+    def test_audit_and_scan_json_flags(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = harnist.main(["audit", "--json"])
+        self.assertEqual(rc, 0)
+        aud = json.loads(buf.getvalue())
+        self.assertIn("marked", aud)
+        self.assertIn("audit_file", aud)
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = harnist.main(["scan", "--root", str(self.tmp), "--json"])
+        self.assertEqual(rc2, 0)
+        sc = json.loads(buf2.getvalue())
+        self.assertIn("projects", sc)
+        self.assertIn("modules", sc)
+
     def _log(self, body):
         f = self.tmp / "req.log"
         f.write_text("=== REQUEST ===\nPOST https://x/responses\n\n=== REQUEST BODY ===\n" + json.dumps(body) + "\n\n=== RESPONSE 200 ===\n")

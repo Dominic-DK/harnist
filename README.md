@@ -174,7 +174,7 @@ profiles:
     shell_allow: [git status, git diff, python3 run_tests.py]
 ```
 
-`harnist profile compile review --for codex` turns the declaration into that CLI's flags and grades each property **enforced / approx / unenforced**. The same declaration holds differently per vendor. Codex can't enforce a shell allowlist (exec forces approval never), and Claude can't block network use by allowed shell commands. `harnist profile probe review` launches the child once with the compiled flags. It judges from file existence and tool output in the trace, never from the child's own report. Each verdict is PASS, FAIL (contradicts the declaration), gap (a limit compile already reported), or n/a (no way to observe on that vendor). It exits 1 on any FAIL. A probe runs one real session per vendor, on haiku for Claude and reasoning effort low for Codex unless the profile names a model.
+`harnist profile compile review --for codex` (or `--for gemini`, `--for agy`, `--for all`) turns the declaration into that CLI's flags and grades each property **enforced / approx / unenforced**. The same declaration holds differently per vendor. Codex can't enforce a shell allowlist (exec forces approval never), Claude can't block network use by allowed shell commands, Gemini CLI uses `--approval-mode plan|auto_edit` with prompt-enforced JSON schemas, and Antigravity (`agy`) enforces least-privilege `--settings` rules and native `--json-schema`. `harnist profile probe review` launches the child once with the compiled flags. It judges from file existence and tool output in the trace, never from the child's own report. Each verdict is PASS, FAIL (contradicts the declaration), gap (a limit compile already reported), or n/a (no way to observe on that vendor). It exits 1 on any FAIL. A probe runs one real session per vendor, on haiku for Claude and reasoning effort low for Codex unless the profile names a model.
 
 A profile can also pick the mods its child loads. `mods: [lens, runtime]` compiles to `--plugin-dir` for each (bundled names resolve to this repo's folders, anything else is a path), and `runtime: roles.json` hands that child its own per-role subagent rules through `HARNIST_RUNTIME_CONFIG`. Add `agent` to `tools` so the child can spawn subagents at all; compile warns when `runtime` is set without it. So a worker launched for research can cut user plugins, carry only lens and runtime, and fan out to Explore subagents that receive no skill list, no MCP notes and no CLAUDE.md. Codex has no mods, so both keys grade as unenforced there. With `lens` and `runtime` both in `mods`, `harnist profile probe` also spawns one subagent per role and one of each banned type, then judges from the lens record whether each role's skill list, MCP notes and CLAUDE.md were cut, its model held and the banned spawns were refused.
 
@@ -237,7 +237,7 @@ A module can point at another repo's `.claude/` as its `source`, so the original
 ```
 harnist demo [--open]                             fake workspace, read-only dashboard
 harnist view [--open] [--no-baseline]             dashboard for your repos
-harnist list | scan                               registry modules · module usage per repo
+harnist list | scan [--json]                      registry modules · module usage per repo
 harnist init [dir] --modules base/... domain/...  new harness.yaml
 harnist generate [-m harness.yaml] [--dry-run] [--frozen] [--adopt] [--force]
 harnist check                                     drift and lock check (exit 1 on drift)
@@ -249,8 +249,8 @@ harnist recall skill:<x> --attach . | --global    bring an archived skill back
 harnist skills [--name-only S ...] [--reset S ...] every skill the model receives, and hiding unused descriptions
 harnist bench                                     measure startup time, base tokens and cost
 harnist lens [--days N] [--stats] [--json]         lens records — loaded but unused items, or cost and latency
-harnist audit [--mark]                            record the current global state as audited
-harnist profile list | compile <name> | probe <name> [--for claude|codex] [--format report|shell|json]
+harnist audit [--mark] [--json]                   record or inspect global audit snapshot
+harnist profile list | compile <name> | probe <name> [--for claude|codex|gemini|agy|all] [--format report|shell|json]
                                                   child profiles — compile flags with enforcement grades, probe that they hold
 ```
 

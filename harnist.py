@@ -17,6 +17,7 @@ import fnmatch
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -24,10 +25,36 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, TypedDict
 
 import yaml
 
 VERSION = 1
+PROFILE_VENDORS = ("claude", "codex", "gemini", "agy")
+logger = logging.getLogger("harnist")
+if os.environ.get("HARNIST_DEBUG") == "1":
+    logging.basicConfig(level=logging.DEBUG, format="[harnist] %(levelname)s %(message)s")
+
+
+class ProfileProperty(TypedDict):
+    prop: str
+    value: Any
+    level: str
+    how: str
+
+
+class CompiledProfile(TypedDict):
+    vendor: str
+    argv: list[str]
+    env: dict[str, str]
+    props: list[ProfileProperty]
+    notes: list[str]
+
+
+class AuditReport(TypedDict):
+    marked: bool
+    new_items: list[str] | None
+    audit_file: str
 LAYERS = {"base": 0, "domain": 1, "project": 2}
 BEGIN = "<!-- harnist:begin -->"
 END = "<!-- harnist:end -->"
@@ -2882,10 +2909,105 @@ def compile_profile(p: dict, vendor: str, base: Path, schema_path: Path | None =
             notes.append(tr("codex exec 에는 서브에이전트 도구가 없다 — tools 의 agent 는 무시된다"))
         if p.get("mods") or p.get("runtime"):
             prop("mods", p.get("mods") or [], "none", tr("Codex 에는 모드가 없다 — mods·runtime 은 무시된다"))
+    elif vendor == "gemini":
+        approval = "auto_edit" if p["write"] == "workspace" else "plan"
+        argv = ["gemini", "--output-format", "stream-json" if p["trace"] else "text", "--approval-mode", approval]
+        use_sandbox = (not p["network"]) or (p["write"] == "workspace")
+        if use_sandbox:
+            argv += ["--sandbox"]
+        if p.get("model"):
+            argv += ["--model", str(p["model"])]
+        argv += ["-p", "Follow the instructions provided on stdin."]
+        env["LLM_ASSEMBLE_WORKER"] = "1"
+
+        prop("write", p["write"], "enforced" if p["write"] == "none" else "approx",
+             tr("--approval-mode plan 으로 읽기 전용 도구를 강제한다") if p["write"] == "none"
+             else tr("--approval-mode auto_edit + --sandbox 로 작업 폴더 편집을 허용한다"))
+        prop("network", bool(p["network"]), "approx" if use_sandbox else "none",
+             tr("--sandbox 격리 설정에 의존한다 — 네트워크 차단 여부는 샌드박스 백엔드에 따라 다르다") if use_sandbox
+             else tr("네트워크 제한 플래그가 없다"))
+        prop("inherit", p["inherit"], "none",
+             tr("Gemini CLI 는 ~/.gemini/GEMINI.md·settings.json 을 기본으로 읽는다"))
+        prop("tools", tools, "approx",
+             tr("개별 도구 목록 대신 --approval-mode(plan/auto_edit)로 근사한다"))
+        if allow:
+            prop("shell_allow", allow, "none",
+                 tr("Gemini CLI 는 명령별 셸 허용 목록 플래그를 제공하지 않는다"))
+        prop("output", p["output"], "none",
+             tr("네이티브 --json-schema 플래그가 없어 프롬프트로 JSON Schema 출력을 요청하고 후검증한다") if schema is not None
+             else tr("표준 출력 텍스트를 반환한다"))
+        prop("persist", p["persist"], "enforced" if not p["persist"] else "none",
+             tr("비대화형 -p 실행으로 단일 턴을 처리한다") if not p["persist"]
+             else tr("대화 세션을 유지한다"))
+        prop("trace", p["trace"], "enforced" if p["trace"] else "none",
+             tr("--output-format stream-json 이 init·tool_use·tool_result·result 이벤트를 출력한다") if p["trace"] else "-")
+        if p.get("mods") or p.get("runtime"):
+            prop("mods", p.get("mods") or [], "none", tr("Gemini CLI 에는 Claude 모드가 없다 — mods·runtime 은 무시된다"))
+    elif vendor == "agy":
+        if p["write"] == "workspace":
+            cmd_allows = [f"command({c})" for c in allow] if allow else ["command(*)"]
+            agy_settings: dict[str, Any] = {
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+                "permissions": {
+                    "allow": ["read_file(*)", "write_file(.)"] + cmd_allows,
+                    "deny": ["command(git push)", "command(git reset --hard)"],
+                },
+            }
+        else:
+            cmd_allows = [f"command({c})" for c in allow] if allow else ["command(git status)", "command(git diff)", "command(rg)", "command(ls)", "command(cat)"]
+            agy_settings = {
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+                "permissions": {
+                    "allow": ["read_file(*)"] + cmd_allows,
+                    "deny": ["write_file(*)", "command(rm)", "command(mv)", "command(cp)", "command(mkdir)", "command(git commit)", "command(git push)"],
+                },
+            }
+        argv = [
+            "agy", "--input-format", "stream-json", "--output-format", "stream-json",
+            "--disable-slash-commands", "--sandbox",
+            "--settings", json.dumps(agy_settings, ensure_ascii=False, separators=(",", ":")),
+        ]
+        if p["write"] == "workspace":
+            argv += ["--mode", "accept-edits"]
+        if p.get("model"):
+            argv += ["--model", str(p["model"])]
+        if p.get("effort"):
+            argv += ["--effort", str(p["effort"])]
+        if schema is not None:
+            argv += ["--json-schema", json.dumps(schema, ensure_ascii=False, separators=(",", ":"))]
+        argv += ["--print="]
+        env["LLM_ASSEMBLE_WORKER"] = "1"
+
+        prop("write", p["write"], "enforced" if p["write"] == "none" else "approx",
+             tr("allowNonWorkspaceAccess=false + deny(write_file, 변이 명령) + 터미널 샌드박스") if p["write"] == "none"
+             else tr("allowNonWorkspaceAccess=false + write_file(.) + --mode accept-edits"))
+        prop("network", bool(p["network"]), "approx",
+             tr("터미널 샌드박스가 셸 네트워크를 제한한다"))
+        prop("inherit", p["inherit"], "approx" if p["inherit"] == "project" else "none",
+             tr("--disable-slash-commands 와 LLM_ASSEMBLE_WORKER=1 로 대화형 훅·슬래시 명령을 차단한다") if p["inherit"] == "project"
+             else tr("사용자 전역 규칙을 그대로 상속한다"))
+        prop("tools", tools, "approx",
+             tr("--settings permissions allow/deny 규칙으로 도구 접근을 제어한다"))
+        if allow:
+            prop("shell_allow", allow, "approx",
+                 tr("--settings permissions.allow 에 command(...) 규칙으로 지정할 수 있다"))
+        prop("output", p["output"], "enforced" if schema is not None else "none",
+             tr("--json-schema 로 구조화 JSON 출력을 강제한다") if schema is not None
+             else tr("result 이벤트의 response 텍스트를 반환한다"))
+        prop("persist", p["persist"], "approx" if not p["persist"] else "none",
+             tr("단발 --print= 스트림 실행으로 부모 대화 문맥을 물려받지 않는다") if not p["persist"]
+             else tr("대화 기록이 저장된다"))
+        prop("trace", p["trace"], "enforced" if p["trace"] else "none",
+             tr("--output-format stream-json 이 init·step_update·result 이벤트를 출력한다") if p["trace"] else "-")
+        if p.get("mods") or p.get("runtime"):
+            prop("mods", p.get("mods") or [], "none", tr("agy 에는 Claude 모드가 없다 — mods·runtime 은 무시된다"))
     else:
-        raise HarnistError(tr("--for 는 claude 또는 codex"))
+        raise HarnistError(tr("--for 는 claude, codex, gemini, agy 중 하나"))
     if p["output"] == "schema" and not p.get("schema"):
         notes.append(tr("schema 파일을 정하지 않아 최소 스키마({{done}})를 썼다 — 실제 작업에는 profiles.<이름>.schema 를 둔다"))
+    logger.debug("compiled profile for vendor=%s argv_len=%d", vendor, len(argv))
     return {"vendor": vendor, "argv": argv, "env": env, "props": props, "notes": notes}
 
 
@@ -3228,6 +3350,7 @@ def main(argv=None) -> int:
     pp.add_argument("--to", required=True)
     au = sub.add_parser("audit", help=tr("전역 점검 스냅샷 — --mark 로 현재 상태를 점검 완료로 기록"))
     au.add_argument("--mark", action="store_true")
+    au.add_argument("--json", action="store_true")
     us = sub.add_parser("usage", help=tr("전역 스킬·에이전트·플러그인의 레포별 실제 사용(세션 기록)"))
     us.add_argument("--days", type=int, default=90)
     us.add_argument("--json", action="store_true")
@@ -3252,6 +3375,7 @@ def main(argv=None) -> int:
         x.add_argument("repo", nargs="?", default=".")
     sc = sub.add_parser("scan", help=tr("레포별 모듈 사용 현황(텍스트)"))
     sc.add_argument("--root", default=os.environ.get("HARNIST_ROOT", "~/Documents/github"))
+    sc.add_argument("--json", action="store_true")
     vp = sub.add_parser("view", help=tr("로컬 웹 지도"))
     vp.add_argument("--root", default=os.environ.get("HARNIST_ROOT", "~/Documents/github"))
     vp.add_argument("--port", type=int, default=8765)
@@ -3268,10 +3392,10 @@ def main(argv=None) -> int:
     bp = sub.add_parser("bench", help=tr("세션 기동 시간·기본 컨텍스트 토큰·비용 측정 (claude -p 두 번)"))
     bp.add_argument("--label", default="check")
     bp.add_argument("--root", default=os.environ.get("HARNIST_ROOT", "~/Documents/github"))
-    pf = sub.add_parser("profile", help=tr("교차 벤더 자식 프로필 — claude -p·codex exec 인자로 컴파일하고 실제 성립을 탐침"))
+    pf = sub.add_parser("profile", help=tr("교차 벤더 자식 프로필 — claude·codex·gemini·agy 인자로 컴파일하고 실제 성립을 탐침"))
     pf.add_argument("action", choices=["list", "compile", "probe"])
     pf.add_argument("name", nargs="?")
-    pf.add_argument("--for", dest="vendor", choices=["claude", "codex"])
+    pf.add_argument("--for", dest="vendor", choices=["claude", "codex", "gemini", "agy", "all"])
     pf.add_argument("-m", "--manifest", default="harness.yaml")
     pf.add_argument("--format", choices=["report", "shell", "json"], default="report")
     pf.add_argument("--request-log", action="append", default=[],
@@ -3289,9 +3413,16 @@ def main(argv=None) -> int:
             return 0
         if a.cmd == "audit":
             if a.mark:
-                print(tr("점검 완료로 기록: {path}", path=tilde(mark_audit())))
+                path = mark_audit()
+                if a.json:
+                    print(json.dumps({"marked": True, "new_items": [], "audit_file": tilde(path)}, ensure_ascii=False, indent=2))
+                else:
+                    print(tr("점검 완료로 기록: {path}", path=tilde(path)))
                 return 0
             new = new_since_audit()
+            if a.json:
+                print(json.dumps({"marked": False, "new_items": new, "audit_file": tilde(audit_path())}, ensure_ascii=False, indent=2))
+                return 0
             print(tr("점검 기록 없음 — 첫 점검이 필요하다") if new is None else
                   tr("마지막 점검 이후 새 전역 항목: {items}", items=", ".join(new)) if new else
                   tr("마지막 점검 이후 새 전역 항목 없음"))
@@ -3378,14 +3509,17 @@ def main(argv=None) -> int:
                 return 0
             if not a.name or a.name not in profs:
                 raise HarnistError(tr("프로필 이름을 정한다: {names}", names=", ".join(profs)))
-            vendors = [a.vendor] if a.vendor else ["claude", "codex"]
+            vendors = list(PROFILE_VENDORS) if a.vendor == "all" else ([a.vendor] if a.vendor else ["claude", "codex"])
             base = mp.parent if mp.exists() else Path.cwd()
             if a.action == "compile":
                 for v in vendors:
                     print_compiled(a.name, compile_profile(profs[a.name], v, base), a.format)
                 return 0
+            probe_vendors = [v for v in vendors if v in ("claude", "codex")]
+            if not probe_vendors:
+                raise HarnistError(tr("probe 는 claude 또는 codex 만 지원한다"))
             fails = 0
-            for v in vendors:
+            for v in probe_vendors:
                 res = probe_profile(profs[a.name], v, base, request_log=[Path(x).expanduser() for x in a.request_log] or None,
                                     codex_base_url=a.codex_base_url)
                 if a.format == "json":
@@ -3437,6 +3571,9 @@ def main(argv=None) -> int:
         if a.cmd == "scan":
             extra = sorted((Path(__file__).resolve().parent / "manifests").glob("*/harness.yaml"))
             st = collect_state(Path(a.root).expanduser().resolve(), extra)
+            if a.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2, default=str))
+                return 0
             print(tr("== 프로젝트"))
             for p in st["projects"]:
                 print(f"{p['name']:20} {p['status']:8} {p['path']}")
@@ -3855,6 +3992,35 @@ EN = {
     "--ignore-user-config 는 service_tier(fast 등)도 버린다 — 속도·비용 조건이 부모와 달라진다": "--ignore-user-config also drops service_tier (fast and the like) — speed and cost differ from the parent",
     "config.toml(MCP·플러그인·web_search·model)을 끊고 스킬 안내 블록을 끈다. 사용자 hooks.json 차단 여부는 미확인": "cuts config.toml (MCP, plugins, web_search, model) and turns off the skills block. Whether user hooks.json is blocked is unverified",
     "Codex 탐침의 모델 요청을 보낼 로깅 프록시 주소 (openai_base_url)": "logging proxy address for the Codex probe's model requests (openai_base_url)",
+    "교차 벤더 자식 프로필 — claude·codex·gemini·agy 인자로 컴파일하고 실제 성립을 탐침": "cross-vendor child profiles — compile to claude / codex / gemini / agy flags and probe that they hold",
+    "--for 는 claude, codex, gemini, agy 중 하나": "--for must be one of claude, codex, gemini, or agy",
+    "--approval-mode plan 으로 읽기 전용 도구를 강제한다": "enforces read-only tools via --approval-mode plan",
+    "--approval-mode auto_edit + --sandbox 로 작업 폴더 편집을 허용한다": "allows workspace edits via --approval-mode auto_edit + --sandbox",
+    "--sandbox 격리 설정에 의존한다 — 네트워크 차단 여부는 샌드박스 백엔드에 따라 다르다": "relies on --sandbox isolation; network blocking depends on the sandbox backend",
+    "네트워크 제한 플래그가 없다": "no network restriction flag",
+    "Gemini CLI 는 ~/.gemini/GEMINI.md·settings.json 을 기본으로 읽는다": "Gemini CLI loads ~/.gemini/GEMINI.md and settings.json by default",
+    "개별 도구 목록 대신 --approval-mode(plan/auto_edit)로 근사한다": "approximated via --approval-mode (plan/auto_edit) rather than per-tool allowlists",
+    "Gemini CLI 는 명령별 셸 허용 목록 플래그를 제공하지 않는다": "Gemini CLI has no per-command shell allowlist flag",
+    "네이티브 --json-schema 플래그가 없어 프롬프트로 JSON Schema 출력을 요청하고 후검증한다": "no native --json-schema flag; JSON Schema is requested via prompt and validated post-hoc",
+    "표준 출력 텍스트를 반환한다": "returns plain text on stdout",
+    "비대화형 -p 실행으로 단일 턴을 처리한다": "runs a single headless turn via -p",
+    "대화 세션을 유지한다": "keeps the conversation session",
+    "--output-format stream-json 이 init·tool_use·tool_result·result 이벤트를 출력한다": "--output-format stream-json emits init, tool_use, tool_result, and result events",
+    "Gemini CLI 에는 Claude 모드가 없다 — mods·runtime 은 무시된다": "Gemini CLI has no Claude mods — mods and runtime are ignored",
+    "allowNonWorkspaceAccess=false + deny(write_file, 변이 명령) + 터미널 샌드박스": "allowNonWorkspaceAccess=false + deny(write_file, mutating commands) + terminal sandbox",
+    "allowNonWorkspaceAccess=false + write_file(.) + --mode accept-edits": "allowNonWorkspaceAccess=false + write_file(.) + --mode accept-edits",
+    "터미널 샌드박스가 셸 네트워크를 제한한다": "terminal sandbox restricts shell network access",
+    "--disable-slash-commands 와 LLM_ASSEMBLE_WORKER=1 로 대화형 훅·슬래시 명령을 차단한다": "blocks interactive hooks and slash commands via --disable-slash-commands and LLM_ASSEMBLE_WORKER=1",
+    "사용자 전역 규칙을 그대로 상속한다": "inherits user global rules as-is",
+    "--settings permissions allow/deny 규칙으로 도구 접근을 제어한다": "controls tool access via --settings permissions allow/deny rules",
+    "--settings permissions.allow 에 command(...) 규칙으로 지정할 수 있다": "can be scoped with command(...) rules in --settings permissions.allow",
+    "--json-schema 로 구조화 JSON 출력을 강제한다": "enforces structured JSON output via --json-schema",
+    "result 이벤트의 response 텍스트를 반환한다": "returns the response text from the result event",
+    "단발 --print= 스트림 실행으로 부모 대화 문맥을 물려받지 않는다": "single-shot --print= stream run does not inherit parent conversation context",
+    "대화 기록이 저장된다": "conversation history is persisted",
+    "--output-format stream-json 이 init·step_update·result 이벤트를 출력한다": "--output-format stream-json emits init, step_update, and result events",
+    "agy 에는 Claude 모드가 없다 — mods·runtime 은 무시된다": "agy has no Claude mods — mods and runtime are ignored",
+    "probe 는 claude 또는 codex 만 지원한다": "probe only supports claude or codex",
     # demo.py
     "데모 세계: {path}": "demo world: {path}",
 }

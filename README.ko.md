@@ -178,7 +178,7 @@ profiles:
     shell_allow: [git status, git diff, python3 run_tests.py]
 ```
 
-`harnist profile compile review --for codex`는 선언을 그 CLI의 인자로 옮기고, 속성마다 **강제됨 / 근사 / 강제 불가**를 붙입니다. 같은 선언이라도 벤더마다 지키는 방식이 다릅니다. Codex는 셸 허용 목록을 강제하지 못하고(exec는 승인 never), Claude는 허용된 셸 명령의 네트워크를 막지 못합니다. `harnist profile probe review`는 컴파일한 인자로 자식을 실제로 한 번 띄웁니다. 그리고 자기보고가 아니라 파일 존재 여부와 트레이스 속 도구 출력으로 판정합니다. 결과는 PASS, FAIL(선언과 어긋남), gap(compile이 이미 신고한 한계), n/a(그 벤더에 관찰 수단이 없음) 중 하나입니다. FAIL이 있으면 exit 1입니다. 탐침은 실제 세션을 벤더마다 한 번씩 띄웁니다. 모델을 정하지 않으면 Claude는 haiku, Codex는 reasoning effort low로 돌립니다.
+`harnist profile compile review --for codex` (또는 `--for gemini`, `--for agy`, `--for all`)는 선언을 그 CLI의 인자로 옮기고, 속성마다 **강제됨 / 근사 / 강제 불가**를 붙입니다. 같은 선언이라도 벤더마다 지키는 방식이 다릅니다. Codex는 셸 허용 목록을 강제하지 못하고(exec는 승인 never), Claude는 허용된 셸 명령의 네트워크를 막지 못하며, Gemini CLI는 `--approval-mode plan|auto_edit`과 프롬프트 기반 JSON 스키마를 쓰고, Antigravity(`agy`)는 최소 권한 `--settings` 규칙과 네이티브 `--json-schema`로 강제합니다. `harnist profile probe review`는 컴파일한 인자로 자식을 실제로 한 번 띄웁니다. 그리고 자기보고가 아니라 파일 존재 여부와 트레이스 속 도구 출력으로 판정합니다. 결과는 PASS, FAIL(선언과 어긋남), gap(compile이 이미 신고한 한계), n/a(그 벤더에 관찰 수단이 없음) 중 하나입니다. FAIL이 있으면 exit 1입니다. 탐침은 실제 세션을 벤더마다 한 번씩 띄웁니다. 모델을 정하지 않으면 Claude는 haiku, Codex는 reasoning effort low로 돌립니다.
 
 프로필로 자식이 실을 모드도 고를 수 있습니다. `mods: [lens, runtime]`은 각각 `--plugin-dir`로 컴파일됩니다(이 레포에 든 이름은 레포 폴더로, 그 밖의 값은 경로로 풉니다). `runtime: roles.json`은 그 자식만의 역할별 서브에이전트 규칙을 `HARNIST_RUNTIME_CONFIG`로 넘깁니다. 자식이 서브에이전트를 띄우려면 `tools`에 `agent`가 있어야 하고, 없이 `runtime`만 두면 compile이 경고합니다. 예를 들어 조사용 일꾼은 사용자 플러그인을 끊고 lens와 runtime만 실은 채, 스킬 목록·MCP 안내·CLAUDE.md를 받지 않는 Explore 서브에이전트로 나눠 찾게 할 수 있습니다. Codex에는 모드가 없어서 두 키 모두 강제 불가로 표시됩니다. `mods`에 `lens`와 `runtime`이 함께 있으면 `harnist profile probe`가 역할마다 서브에이전트를 하나씩, 금지한 종류도 하나씩 띄웁니다. 그리고 lens 기록으로 역할마다 스킬 목록·MCP 안내·CLAUDE.md가 깎였는지, 모델이 지켜졌는지, 금지한 생성이 거부됐는지를 판정합니다.
 
@@ -241,7 +241,7 @@ registry/                          공유 모듈 (개인 데이터 — gitignore
 ```
 harnist demo [--open]                             가짜 작업 공간, 읽기 전용 대시보드
 harnist view [--open] [--no-baseline]             내 레포 대시보드
-harnist list | scan                               레지스트리 모듈 · 레포별 모듈 사용
+harnist list | scan [--json]                      레지스트리 모듈 · 레포별 모듈 사용
 harnist init [dir] --modules base/... domain/...  새 harness.yaml
 harnist generate [-m harness.yaml] [--dry-run] [--frozen] [--adopt] [--force]
 harnist check                                     드리프트·락 검사 (어긋나면 exit 1)
@@ -253,8 +253,8 @@ harnist recall skill:<x> --attach . | --global    보관한 스킬 되살리기
 harnist skills [--name-only S ...] [--reset S ...] 모델이 받는 스킬 전부, 안 쓰는 설명 숨기기
 harnist bench                                     기동 시간·기본 토큰·비용 측정
 harnist lens [--days N] [--stats] [--json]         lens 기록 — 실렸지만 안 쓴 항목, 또는 비용·지연
-harnist audit [--mark]                            현재 전역 상태를 점검 완료로 기록
-harnist profile list | compile <이름> | probe <이름> [--for claude|codex] [--format report|shell|json]
+harnist audit [--mark] [--json]                   현재 전역 상태를 점검 완료로 기록·조회
+harnist profile list | compile <이름> | probe <이름> [--for claude|codex|gemini|agy|all] [--format report|shell|json]
                                                   자식 프로필 — 인자 컴파일·강제 등급 · 실제 성립 탐침
 ```
 
